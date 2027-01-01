@@ -6,9 +6,12 @@ it into a gzip archive (.sql.gz) with timestamped naming, rotates older archives
 to respect the BACKUP_KEEP retention limit, and logs all operations.
 """
 
+from __future__ import annotations
+
 import os
 import sys
 import gzip
+import tempfile
 from datetime import datetime
 from pathlib import Path
 
@@ -18,6 +21,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from common import (
     get_db_connection,
     setup_logger,
+    parse_backup_keep,
     DB_PATH,
     BACKUPS_DIR,
     BACKUP_KEEP
@@ -34,8 +38,7 @@ def create_backup(db_path: str = None, backup_dir: Path = None, keep_count: int 
     """
     path = db_path or DB_PATH
     out_dir = backup_dir or BACKUPS_DIR
-    raw_keep = keep_count if keep_count is not None else int(os.environ.get("BACKUP_KEEP", BACKUP_KEEP))
-    keep = max(1, raw_keep)
+    keep = parse_backup_keep(keep_count, default=BACKUP_KEEP)
 
     out_dir.mkdir(parents=True, exist_ok=True)
 
@@ -44,20 +47,34 @@ def create_backup(db_path: str = None, backup_dir: Path = None, keep_count: int 
         logger.error(f"Database file not found: {path}")
         raise FileNotFoundError(f"Database file not found: {path}")
 
-    # Connect to database and dump SQL
-    conn = get_db_connection(path)
+    # Connect to database and atomically dump compressed SQL
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     backup_filename = f"records_{timestamp}.sql.gz"
     backup_file_path = out_dir / backup_filename
 
-    # Write gzipped SQL dump with temporary foreign_keys=OFF pragma
-    # to guarantee seamless table creation order upon restore
-    with gzip.open(backup_file_path, "wt", encoding="utf-8") as gz_file:
-        gz_file.write("PRAGMA foreign_keys = OFF;\n")
-        for line in conn.iterdump():
-            gz_file.write(f"{line}\n")
-        gz_file.write("PRAGMA foreign_keys = ON;\n")
-    conn.close()
+    conn = get_db_connection(path)
+    tmp_fd, tmp_name = tempfile.mkstemp(prefix=".records_", suffix=".sql.gz.tmp", dir=str(out_dir))
+    tmp_path = Path(tmp_name)
+    try:
+        try:
+            os.chmod(tmp_path, 0o600)
+        except OSError:
+            pass
+        with os.fdopen(tmp_fd, "wb") as raw_tmp:
+            with gzip.GzipFile(filename=backup_filename, mode="wb", fileobj=raw_tmp) as gz_raw:
+                gz_raw.write(b"PRAGMA foreign_keys = OFF;\n")
+                for line in conn.iterdump():
+                    gz_raw.write(f"{line}\n".encode("utf-8"))
+                gz_raw.write(b"PRAGMA foreign_keys = ON;\n")
+        os.replace(tmp_path, backup_file_path)
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    finally:
+        conn.close()
 
     file_size = backup_file_path.stat().st_size
 

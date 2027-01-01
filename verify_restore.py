@@ -54,45 +54,52 @@ def verify_latest_backup(db_path: str = None, backup_dir: Path = None) -> bool:
     # Read live counts
     live_conn = get_db_connection(path)
     live_counts = {}
-    with live_conn:
-        for tbl in CORE_TABLES:
-            try:
-                row = live_conn.execute(f"SELECT COUNT(*) AS c FROM {tbl}").fetchone()
-                live_counts[tbl] = row["c"]
-            except sqlite3.OperationalError:
-                live_counts[tbl] = 0
-    live_conn.close()
+    try:
+        with live_conn:
+            for tbl in CORE_TABLES:
+                try:
+                    row = live_conn.execute(f"SELECT COUNT(*) AS c FROM {tbl}").fetchone()
+                    live_counts[tbl] = row["c"]
+                except sqlite3.OperationalError:
+                    live_counts[tbl] = 0
+    finally:
+        live_conn.close()
 
     # Restore into an in-memory database
     restore_conn = sqlite3.connect(":memory:")
-    # Foreign key checks must be temporarily OFF during SQL dump restoration
-    # because tables are dumped alphabetically (courses before departments)
-    restore_conn.execute("PRAGMA foreign_keys = OFF;")
-    with gzip.open(latest_archive, "rt", encoding="utf-8") as gz:
-        sql_script = gz.read()
-    restore_conn.executescript(sql_script)
-    restore_conn.execute("PRAGMA foreign_keys = ON;")
-
-
-    # Compare restored counts
     restored_counts = {}
     all_matched = True
+    try:
+        # Foreign key checks must be temporarily OFF during SQL dump restoration
+        # because tables are dumped alphabetically (courses before departments)
+        restore_conn.execute("PRAGMA foreign_keys = OFF;")
+        with gzip.open(latest_archive, "rt", encoding="utf-8") as gz:
+            sql_script = gz.read()
+        restore_conn.executescript(sql_script)
+        restore_conn.execute("PRAGMA foreign_keys = ON;")
 
-    for tbl in CORE_TABLES:
-        try:
-            row = restore_conn.execute(f"SELECT COUNT(*) AS c FROM {tbl}").fetchone()
-            c = row[0]
-        except sqlite3.OperationalError:
-            c = -1
-        restored_counts[tbl] = c
-        is_ok = (c == live_counts.get(tbl, 0))
-        status_str = "OK" if is_ok else "MISMATCH"
-        if not is_ok:
+        # Verify referential integrity after restore
+        fk_violations = restore_conn.execute("PRAGMA foreign_key_check;").fetchall()
+        if fk_violations:
             all_matched = False
+            logger.error(f"Restore verification failed: {len(fk_violations)} foreign key violation(s)")
 
-        print(f"  {tbl:<13} original={live_counts.get(tbl, 0):<3} restored={c:<3} {status_str}")
+        # Compare restored counts
+        for tbl in CORE_TABLES:
+            try:
+                row = restore_conn.execute(f"SELECT COUNT(*) AS c FROM {tbl}").fetchone()
+                c = row[0]
+            except sqlite3.OperationalError:
+                c = -1
+            restored_counts[tbl] = c
+            is_ok = (c == live_counts.get(tbl, 0))
+            status_str = "OK" if is_ok else "MISMATCH"
+            if not is_ok:
+                all_matched = False
 
-    restore_conn.close()
+            print(f"  {tbl:<13} original={live_counts.get(tbl, 0):<3} restored={c:<3} {status_str}")
+    finally:
+        restore_conn.close()
 
     verdict = "PASS" if all_matched else "FAIL"
     print(f"Restore verification: {verdict}")

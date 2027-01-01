@@ -6,6 +6,8 @@ and loads valid records into SQLite using atomic transactions and INSERT OR IGNO
 Tracks duplicates and rejected rows with reasons, and synchronizes course enrolments.
 """
 
+from __future__ import annotations
+
 import sys
 import re
 import csv
@@ -74,73 +76,73 @@ def run_etl(csv_file_path: str, db_path: str = None) -> dict:
     if not csv_path.exists():
         raise FileNotFoundError(f"Input file not found: {csv_file_path}")
 
-    # Ensure schema & seed data exist
-    init_database(db_path)
-    conn = get_db_connection(db_path)
-
-    # Fetch valid department IDs for foreign key validation
-    with conn:
-        dept_rows = conn.execute("SELECT department_id FROM departments").fetchall()
-        valid_dept_ids = {row["department_id"] for row in dept_rows}
-
-        # Fetch existing matric numbers to distinguish new inserts from duplicates
-        existing_matric_rows = conn.execute("SELECT matric_no FROM students").fetchall()
-        existing_matrics = {row["matric_no"] for row in existing_matric_rows}
-
-    rows_read = 0
-    rows_loaded = 0
-    duplicates = 0
-    rows_rejected = 0
-    rejections = []
-    seen_in_batch = set()
-    to_insert = []
-
-    with open(csv_path, mode="r", encoding="utf-8") as f:
-        reader = csv.DictReader(f)
-        for raw_row in reader:
-            if not raw_row or not any(raw_row.values()):
-                continue
-            # Normalize whitespace in keys and values
-            row = {k.strip(): (v.strip() if v else "") for k, v in raw_row.items() if k}
-            rows_read += 1
-            matric = row.get("matric_no", "")
-
-            # Pre-validation
-            is_valid, reason = validate_row(row, valid_dept_ids)
-            if not is_valid:
-                rows_rejected += 1
-                rejections.append((matric, reason))
-                continue
-
-            # Duplicate detection (either already in DB or duplicate in this file)
-            if matric in existing_matrics or matric in seen_in_batch:
-                duplicates += 1
-                continue
-
-            seen_in_batch.add(matric)
-            to_insert.append((
-                matric,
-                row["full_name"].strip(),
-                int(row["department_id"]),
-                row["email"].strip()
-            ))
-
-    # Transactional batch insert
-    if to_insert:
+    # Ensure schema & seed data exist and reuse the initialized connection
+    conn = init_database(db_path)
+    try:
+        # Fetch valid department IDs for foreign key validation
         with conn:
-            cursor = conn.cursor()
-            cursor.executemany(
-                """
-                INSERT OR IGNORE INTO students (matric_no, full_name, department_id, email)
-                VALUES (?, ?, ?, ?)
-                """,
-                to_insert
-            )
-            rows_loaded = cursor.rowcount
+            dept_rows = conn.execute("SELECT department_id FROM departments").fetchall()
+            valid_dept_ids = {row["department_id"] for row in dept_rows}
 
-    # Automatically synchronize departmental enrolments
-    auto_enrol_students(conn)
-    conn.close()
+            # Fetch existing matric numbers to distinguish new inserts from duplicates
+            existing_matric_rows = conn.execute("SELECT matric_no FROM students").fetchall()
+            existing_matrics = {row["matric_no"] for row in existing_matric_rows}
+
+        rows_read = 0
+        rows_loaded = 0
+        duplicates = 0
+        rows_rejected = 0
+        rejections = []
+        seen_in_batch = set()
+        to_insert = []
+
+        with open(csv_path, mode="r", encoding="utf-8") as f:
+            reader = csv.DictReader(f)
+            for raw_row in reader:
+                if not raw_row or not any(raw_row.values()):
+                    continue
+                # Normalize whitespace in keys and values
+                row = {k.strip(): (v.strip() if v else "") for k, v in raw_row.items() if k}
+                rows_read += 1
+                matric = row.get("matric_no", "")
+
+                # Pre-validation
+                is_valid, reason = validate_row(row, valid_dept_ids)
+                if not is_valid:
+                    rows_rejected += 1
+                    rejections.append((matric, reason))
+                    continue
+
+                # Duplicate detection (either already in DB or duplicate in this file)
+                if matric in existing_matrics or matric in seen_in_batch:
+                    duplicates += 1
+                    continue
+
+                seen_in_batch.add(matric)
+                to_insert.append((
+                    matric,
+                    row["full_name"].strip(),
+                    int(row["department_id"]),
+                    row["email"].strip()
+                ))
+
+        # Transactional batch insert
+        if to_insert:
+            with conn:
+                cursor = conn.cursor()
+                cursor.executemany(
+                    """
+                    INSERT OR IGNORE INTO students (matric_no, full_name, department_id, email)
+                    VALUES (?, ?, ?, ?)
+                    """,
+                    to_insert
+                )
+                rows_loaded = cursor.rowcount
+
+        # Automatically synchronize departmental enrolments
+        auto_enrol_students(conn)
+    finally:
+        conn.close()
 
     # Log summary and rejections
     logger.info(f"read={rows_read} loaded={rows_loaded} duplicates={duplicates} rejected={rows_rejected}")

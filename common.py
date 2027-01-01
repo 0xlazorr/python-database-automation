@@ -27,7 +27,20 @@ for directory in (LOGS_DIR, BACKUPS_DIR, REPORTS_DIR, DATA_DIR):
 # Configuration from environment with robust defaults
 DEFAULT_DB_PATH = str(BASE_DIR / "records.db")
 DB_PATH = os.environ.get("DB_PATH", DEFAULT_DB_PATH)
-BACKUP_KEEP = int(os.environ.get("BACKUP_KEEP", 3))
+
+
+def parse_backup_keep(value=None, default: int = 3) -> int:
+    """Safely parses a positive integer backup retention count."""
+    raw = os.environ.get("BACKUP_KEEP") if value is None else value
+    if raw is None or str(raw).strip() == "":
+        return max(1, int(default))
+    try:
+        return max(1, int(raw))
+    except (TypeError, ValueError):
+        return max(1, int(default))
+
+
+BACKUP_KEEP = parse_backup_keep(default=3)
 LOG_FILE = LOGS_DIR / "automation.log"
 
 
